@@ -1,0 +1,472 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Phone Flight Sim (Web)</title>
+  <style>
+    :root { --bg:#05060a; --fg:#e8eefc; --muted:#9fb2d9; }
+    html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font-family:-apple-system,system-ui,Segoe UI,Roboto,Arial;}
+    canvas{display:block;width:100vw;height:100vh;touch-action:none;}
+    .hud{
+      position:fixed; left:12px; top:12px; right:12px; pointer-events:none;
+      display:flex; gap:10px; align-items:flex-start; justify-content:space-between;
+      text-shadow:0 2px 10px rgba(0,0,0,.6);
+      font-variant-numeric:tabular-nums;
+    }
+    .panel{
+      pointer-events:none;
+      background:rgba(12,16,28,.35);
+      border:1px solid rgba(160,190,255,.18);
+      border-radius:12px;
+      padding:10px 12px;
+      backdrop-filter: blur(8px);
+    }
+    .panel small{color:var(--muted);}
+    .right{display:flex; gap:10px; align-items:flex-start;}
+    .hint{
+      position:fixed; left:12px; bottom:12px; right:12px;
+      background:rgba(12,16,28,.35);
+      border:1px solid rgba(160,190,255,.18);
+      border-radius:12px;
+      padding:10px 12px;
+      backdrop-filter: blur(8px);
+      color:var(--muted);
+      font-size:13px;
+      line-height:1.35;
+    }
+    .btnRow{
+      position:fixed; top:12px; right:12px; display:flex; gap:8px; pointer-events:auto;
+    }
+    button{
+      border:1px solid rgba(160,190,255,.25);
+      background:rgba(12,16,28,.55);
+      color:var(--fg);
+      border-radius:10px;
+      padding:10px 12px;
+      font-weight:600;
+      backdrop-filter: blur(8px);
+    }
+    button:active{transform:scale(.98);}
+  </style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<div class="hud">
+  <div class="panel" id="stats">
+    <div><b>Phone Flight Sim</b> <small id="mode"></small></div>
+    <div id="readout" style="margin-top:6px"></div>
+  </div>
+
+  <div class="right">
+    <div class="panel" id="trimPanel">
+      <div><b>Trim</b></div>
+      <div style="margin-top:6px"><small>Pitch trim:</small> <span id="trimVal">0.00</span></div>
+      <div style="margin-top:6px"><small>Tap screen w/ 2 fingers to reset</small></div>
+    </div>
+  </div>
+</div>
+
+<div class="btnRow">
+  <button id="pauseBtn">Pause</button>
+  <button id="gyroBtn">Gyro: Off</button>
+</div>
+
+<div class="hint" id="hint">
+  <b>Controls (touch):</b><br>
+  • Left thumb = joystick (pitch/roll).<br>
+  • Drag on right side = throttle (up/down).<br>
+  • Two-finger tap = reset. • Double-tap left = pitch trim up, double-tap right = trim down.<br>
+  <b>Keyboard (desktop):</b> WASD pitch/roll, QE yaw, ↑↓ throttle, R reset.
+</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  // ---------- Resize / DPR ----------
+  function resize() {
+    const dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+    canvas.width = Math.floor(innerWidth * dpr);
+    canvas.height = Math.floor(innerHeight * dpr);
+    canvas.style.width = innerWidth + "px";
+    canvas.style.height = innerHeight + "px";
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+  }
+  addEventListener('resize', resize);
+  resize();
+
+  // ---------- Simple flight model ----------
+  // State (meters, seconds)
+  const s = {
+    x: 0, y: 0, z: 250,       // position: x forward (world), y right, z up
+    v: 60,                    // airspeed (m/s)
+    heading: 0,               // yaw angle (rad)
+    pitch: 0,                 // rad
+    roll: 0,                  // rad
+    throttle: 0.55,           // 0..1
+    trim: 0.0,                // pitch trim
+    paused: false,
+    gyro: false
+  };
+
+  // Tuning constants (arcade)
+  const cfg = {
+    g: 9.81,
+    maxThrust: 28.0,          // m/s^2 equivalent accel at full throttle
+    drag0: 0.020,             // base drag coefficient-ish
+    dragV: 0.00055,           // quadratic-ish drag term
+    liftK: 0.085,             // lift gain vs speed^2
+    stallSpeed: 22,           // m/s
+    rollRate: 1.9,            // rad/s at full input
+    pitchRate: 1.3,           // rad/s
+    yawRate: 0.9,             // rad/s
+    rollDamp: 0.8,            // stabilization
+    pitchDamp: 0.65,
+    yawDamp: 0.5,
+    groundZ: 0
+  };
+
+  // Inputs
+  const input = {
+    roll: 0, pitch: 0, yaw: 0,
+    throttle: null, // if dragging
+    keys: new Set()
+  };
+
+  // ---------- Touch controls ----------
+  let joy = { active:false, id:null, cx:0, cy:0, x:0, y:0 };
+  let thr = { active:false, id:null, startY:0, val: s.throttle };
+
+  function clamp(v,a,b){ return Math.max(a, Math.min(b, v)); }
+  function lerp(a,b,t){ return a + (b-a)*t; }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    canvas.setPointerCapture(e.pointerId);
+
+    // Two-finger tap reset is handled by counting touches quickly; pointer events don't give touch count reliably.
+    // We'll also support "two-finger tap" via a quick double pointerdown within 200ms.
+    pointerDownTracker(e);
+
+    const w = innerWidth;
+    if (e.clientX < w * 0.45 && !joy.active) {
+      joy.active = true; joy.id = e.pointerId;
+      joy.cx = e.clientX; joy.cy = e.clientY;
+      joy.x = e.clientX; joy.y = e.clientY;
+    } else if (!thr.active) {
+      thr.active = true; thr.id = e.pointerId;
+      thr.startY = e.clientY;
+      thr.val = s.throttle;
+    }
+  });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (joy.active && e.pointerId === joy.id) {
+      joy.x = e.clientX; joy.y = e.clientY;
+      const dx = (joy.x - joy.cx);
+      const dy = (joy.y - joy.cy);
+      const radius = 80;
+      const nx = clamp(dx / radius, -1, 1);
+      const ny = clamp(dy / radius, -1, 1);
+      input.roll = nx;
+      input.pitch = ny; // down = pitch down
+    }
+    if (thr.active && e.pointerId === thr.id) {
+      const dy = e.clientY - thr.startY;
+      const scale = 260; // pixels for full range
+      s.throttle = clamp(thr.val - dy / scale, 0, 1);
+    }
+  });
+
+  canvas.addEventListener('pointerup', (e) => {
+    if (joy.active && e.pointerId === joy.id) {
+      joy.active = false; joy.id = null;
+      input.roll = 0; input.pitch = 0;
+    }
+    if (thr.active && e.pointerId === thr.id) {
+      thr.active = false; thr.id = null;
+    }
+  });
+
+  // Double-tap trim
+  let lastTapT = 0;
+  let lastTapX = 0;
+  canvas.addEventListener('pointerup', (e) => {
+    const now = performance.now();
+    if (now - lastTapT < 280 && Math.abs(e.clientX - lastTapX) < 70) {
+      // double-tap
+      if (e.clientX < innerWidth * 0.5) s.trim += 0.02;
+      else s.trim -= 0.02;
+      s.trim = clamp(s.trim, -0.35, 0.35);
+      document.getElementById('trimVal').textContent = s.trim.toFixed(2);
+      lastTapT = 0;
+    } else {
+      lastTapT = now; lastTapX = e.clientX;
+    }
+  });
+
+  // Two-finger "tap" approx: detect two pointerdowns in quick succession, then no movement, then up.
+  let pd = [];
+  function pointerDownTracker(e){
+    const now = performance.now();
+    pd.push({t:now, id:e.pointerId});
+    pd = pd.filter(p => now - p.t < 220);
+    if (pd.length >= 2) reset();
+  }
+
+  // ---------- Keyboard controls (desktop) ----------
+  addEventListener('keydown', (e) => {
+    input.keys.add(e.key.toLowerCase());
+    if (e.key === 'ArrowUp') s.throttle = clamp(s.throttle + 0.03, 0, 1);
+    if (e.key === 'ArrowDown') s.throttle = clamp(s.throttle - 0.03, 0, 1);
+    if (e.key.toLowerCase() === 'r') reset();
+  });
+  addEventListener('keyup', (e) => input.keys.delete(e.key.toLowerCase()));
+
+  function sampleKeys(dt){
+    const k = input.keys;
+    const targetRoll  = (k.has('d') ? 1 : 0) + (k.has('a') ? -1 : 0);
+    const targetPitch = (k.has('s') ? 1 : 0) + (k.has('w') ? -1 : 0);
+    const targetYaw   = (k.has('e') ? 1 : 0) + (k.has('q') ? -1 : 0);
+    input.roll  = lerp(input.roll,  targetRoll,  1 - Math.exp(-dt*10));
+    input.pitch = lerp(input.pitch, targetPitch, 1 - Math.exp(-dt*10));
+    input.yaw   = lerp(input.yaw,   targetYaw,   1 - Math.exp(-dt*10));
+  }
+
+  // ---------- Gyro controls (optional) ----------
+  const gyroBtn = document.getElementById('gyroBtn');
+  let gyroSupported = ('DeviceOrientationEvent' in window);
+  let lastOri = null;
+
+  gyroBtn.addEventListener('click', async () => {
+    if (!gyroSupported) { gyroBtn.textContent = "Gyro: N/A"; return; }
+
+    // iOS requires permission request in many cases:
+    if (typeof DeviceOrientationEvent.requestPermission === 'function') {
+      try {
+        const res = await DeviceOrientationEvent.requestPermission();
+        if (res !== 'granted') return;
+      } catch { return; }
+    }
+    s.gyro = !s.gyro;
+    gyroBtn.textContent = s.gyro ? "Gyro: On" : "Gyro: Off";
+    document.getElementById('mode').textContent = s.gyro ? "(gyro + throttle)" : "(touch joystick + throttle)";
+  });
+
+  addEventListener('deviceorientation', (e) => {
+    // beta: front-back tilt, gamma: left-right tilt (deg)
+    lastOri = e;
+  });
+
+  // ---------- Pause ----------
+  const pauseBtn = document.getElementById('pauseBtn');
+  pauseBtn.addEventListener('click', () => {
+    s.paused = !s.paused;
+    pauseBtn.textContent = s.paused ? "Resume" : "Pause";
+  });
+
+  // ---------- Reset ----------
+  function reset(){
+    s.x = 0; s.y = 0; s.z = 250;
+    s.v = 60; s.heading = 0; s.pitch = 0; s.roll = 0;
+    s.throttle = 0.55;
+  }
+
+  // ---------- Physics update ----------
+  function step(dt){
+    // Inputs source
+    sampleKeys(dt);
+
+    let pitchIn = input.pitch;
+    let rollIn  = input.roll;
+    let yawIn   = input.yaw;
+
+    if (s.gyro && lastOri) {
+      // Map phone tilt to controls
+      // gamma ~ roll (left-right), beta ~ pitch (forward-back)
+      const gamma = (lastOri.gamma || 0); // -90..90
+      const beta  = (lastOri.beta  || 0); // -180..180
+      rollIn  = clamp(gamma / 25, -1, 1);
+      pitchIn = clamp(beta  / 25, -1, 1);
+      // yaw stays from touch/keys (0 unless pressed)
+    }
+
+    // Angular rates with damping
+    const rollRate  = cfg.rollRate  * rollIn  - cfg.rollDamp  * s.roll;
+    const pitchRate = cfg.pitchRate * (-pitchIn + s.trim) - cfg.pitchDamp * s.pitch;
+    const yawRate   = cfg.yawRate   * yawIn   - cfg.yawDamp   * 0; // keep yaw a bit free
+
+    s.roll  += rollRate  * dt;
+    s.pitch += pitchRate * dt;
+    s.heading += (yawRate + 0.35 * Math.sin(s.roll)) * dt; // slight coordinated turn feel
+
+    // Clamp attitudes somewhat (avoid flipping)
+    s.pitch = clamp(s.pitch, -1.2, 1.0);
+
+    // Aerodynamics
+    const v = Math.max(0, s.v);
+
+    // Lift roughly proportional to v^2 and cos(bank); stalls below stallSpeed
+    const stall = clamp((v - cfg.stallSpeed) / (cfg.stallSpeed*0.45), 0, 1);
+    const lift = cfg.liftK * v*v * stall * Math.cos(s.roll);
+
+    // Gravity components relative to pitch (simplified)
+    const weight = cfg.g;
+
+    // Thrust and drag affect speed
+    const thrust = cfg.maxThrust * s.throttle;
+    const drag = (cfg.drag0 + cfg.dragV * v*v);
+
+    // Forward accel: thrust - drag - "climb cost"
+    const climbCost = weight * Math.sin(s.pitch) * 0.8;
+    const aForward = thrust - drag - climbCost;
+
+    s.v = clamp(s.v + aForward * dt, 0, 170);
+
+    // Vertical speed from lift vs weight plus pitch component
+    const aUp = (lift - weight) + (0.55 * v * Math.sin(s.pitch)); // pitch contributes to climb
+    s.z += (aUp) * dt * 12; // scaled for fun
+
+    // Simple ground collision
+    if (s.z < cfg.groundZ) { s.z = cfg.groundZ; s.v *= 0.85; s.pitch *= 0.6; }
+
+    // Horizontal movement: move in heading direction with some bank-turn coupling
+    const speedForward = s.v * Math.cos(s.pitch);
+    s.x += Math.cos(s.heading) * speedForward * dt;
+    s.y += Math.sin(s.heading) * speedForward * dt;
+
+    // Minor auto-level at high speed (arcade stability)
+    const stab = clamp((s.v-35)/80, 0, 1);
+    s.roll *= (1 - 0.15*stab*dt);
+  }
+
+  // ---------- Rendering ----------
+  function draw(){
+    const w = innerWidth, h = innerHeight;
+    ctx.clearRect(0,0,w,h);
+
+    // Sky & ground with horizon line based on pitch/roll
+    const pitchPx = s.pitch * (h*0.35);
+    const rollAng = s.roll;
+
+    // Base gradients
+    const skyGrad = ctx.createLinearGradient(0,0,0,h);
+    skyGrad.addColorStop(0, '#0b1a3a');
+    skyGrad.addColorStop(0.55, '#2f5aa7');
+    skyGrad.addColorStop(1, '#b4d3ff');
+
+    const groundGrad = ctx.createLinearGradient(0,0,0,h);
+    groundGrad.addColorStop(0, '#1f3b20');
+    groundGrad.addColorStop(1, '#071b0a');
+
+    // Draw rotated world around center
+    ctx.save();
+    ctx.translate(w/2, h/2 + pitchPx);
+    ctx.rotate(-rollAng);
+
+    // sky
+    ctx.fillStyle = skyGrad;
+    ctx.fillRect(-w*2, -h*2, w*4, h*2);
+
+    // ground
+    ctx.fillStyle = groundGrad;
+    ctx.fillRect(-w*2, 0, w*4, h*2);
+
+    // horizon line
+    ctx.strokeStyle = 'rgba(255,255,255,0.65)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(-w*2, 0);
+    ctx.lineTo(w*2, 0);
+    ctx.stroke();
+
+    // simple "runway / grid" perspective lines on ground
+    ctx.globalAlpha = 0.28;
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = 'rgba(210,255,210,0.6)';
+    for (let i=1;i<=12;i++){
+      const z = i*i*18;
+      const y = z;
+      ctx.beginPath();
+      ctx.moveTo(-w*1.8, y);
+      ctx.lineTo(w*1.8, y);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+
+    ctx.restore();
+
+    // HUD reticle
+    const cx = w/2, cy = h/2;
+    ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 18, 0, Math.PI*2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(cx-42, cy);
+    ctx.lineTo(cx-20, cy);
+    ctx.moveTo(cx+20, cy);
+    ctx.lineTo(cx+42, cy);
+    ctx.stroke();
+
+    // Joy stick indicator
+    if (joy.active){
+      ctx.globalAlpha = 0.9;
+      ctx.strokeStyle = 'rgba(200,220,255,0.85)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(joy.cx, joy.cy, 80, 0, Math.PI*2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(joy.x, joy.y, 22, 0, Math.PI*2);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
+
+    // Throttle bar
+    const barW = 18, barH = Math.min(260, h*0.36);
+    const bx = w - 28, by = h/2 - barH/2;
+    ctx.globalAlpha = 0.85;
+    ctx.fillStyle = 'rgba(200,220,255,0.15)';
+    ctx.fillRect(bx, by, barW, barH);
+    ctx.strokeStyle = 'rgba(200,220,255,0.45)';
+    ctx.strokeRect(bx, by, barW, barH);
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    const fillH = barH * s.throttle;
+    ctx.fillRect(bx, by + (barH - fillH), barW, fillH);
+    ctx.globalAlpha = 1;
+
+    // Readout
+    const kt = s.v * 1.94384;
+    const ft = s.z * 3.28084;
+    const hdg = (s.heading * 180/Math.PI + 360) % 360;
+
+    document.getElementById('readout').innerHTML =
+      `Speed: <b>${kt.toFixed(0)}</b> kt<br>` +
+      `Altitude: <b>${ft.toFixed(0)}</b> ft<br>` +
+      `Throttle: <b>${Math.round(s.throttle*100)}</b>%<br>` +
+      `Pitch/Roll: <b>${(s.pitch*57.2958).toFixed(0)}°</b> / <b>${(s.roll*57.2958).toFixed(0)}°</b><br>` +
+      `Heading: <b>${hdg.toFixed(0)}°</b>`;
+
+    document.getElementById('trimVal').textContent = s.trim.toFixed(2);
+  }
+
+  // ---------- Main loop ----------
+  let last = performance.now();
+  function frame(now){
+    const dt = Math.min(0.033, (now - last) / 1000);
+    last = now;
+
+    if (!s.paused) step(dt);
+    draw();
+    requestAnimationFrame(frame);
+  }
+  document.getElementById('mode').textContent = "(touch joystick + throttle)";
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
